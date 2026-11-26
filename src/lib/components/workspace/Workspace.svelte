@@ -257,6 +257,20 @@
 									</span>
 								</a>
 							{/if}
+							{#if $user?.role === 'user' || $user?.role === 'admin'}
+								<a
+									draggable="false"
+									data-sveltekit-keepfocus
+									aria-current={activeWorkspaceSection === 'games' ? 'page' : null}
+									class="min-w-fit px-1 text-sm inline-flex items-center gap-1 {activeWorkspaceSection ===
+									'games'
+										? 'text-base-900 dark:text-base-100'
+										: 'text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition select-none"
+									href="/workspace/games"
+								>
+									<span>{$i18n.t('Game Studio')}</span>
+								</a>
+							{/if}
 						</div>
 
 						<div class="ml-auto flex shrink-0 items-center gap-1">

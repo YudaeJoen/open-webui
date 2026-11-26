@@ -378,6 +378,24 @@ async def resolve_image_model(
 # Migration from the single-engine settings
 
 
+LEGACY_AUTOMATIC1111_PARAMS = {
+    'cfg_scale': 'cfg_scale',
+    'sampler': 'sampler_name',
+    'scheduler': 'scheduler',
+    'seed': 'seed',
+    'enable_hr': 'enable_hr',
+    'hr_scale': 'hr_scale',
+    'hr_upscaler': 'hr_upscaler',
+    'denoising_strength': 'denoising_strength',
+    'batch_count': 'n_iter',
+    'restore_faces': 'restore_faces',
+    'tiling': 'tiling',
+    'loras': 'loras',
+}
+LEGACY_AUTOMATIC1111_OVERRIDES = {'clip_skip': 'CLIP_stop_at_last_layers', 'vae': 'sd_vae'}
+AUTOMATIC1111_CONFIG_PREFIX = 'image_generation.automatic1111.'
+
+
 def _legacy_generation_connection(values: dict) -> dict | None:
     connection_type = values.get('image_generation.engine') or 'automatic1111'
     enabled = bool(values.get('image_generation.enable'))
@@ -414,7 +432,19 @@ def _legacy_generation_connection(values: dict) -> dict | None:
         connection_type = 'automatic1111'
         url = values.get('image_generation.automatic1111.base_url') or ''
         key = values.get('image_generation.automatic1111.api_auth') or ''
-        config.update(params=values.get('image_generation.automatic1111.api_params') or {})
+        params = dict(values.get('image_generation.automatic1111.api_params') or {})
+        for key, parameter in LEGACY_AUTOMATIC1111_PARAMS.items():
+            value = values.get(AUTOMATIC1111_CONFIG_PREFIX + key)
+            if value not in (None, '', []):
+                params.setdefault(parameter, value)
+        overrides = dict(params.get('override_settings') or {})
+        for key, parameter in LEGACY_AUTOMATIC1111_OVERRIDES.items():
+            value = values.get(AUTOMATIC1111_CONFIG_PREFIX + key)
+            if value not in (None, ''):
+                overrides.setdefault(parameter, value)
+        if overrides:
+            params['override_settings'] = overrides
+        config['params'] = params
         configured = bool(url)
 
     if not configured:
@@ -479,6 +509,8 @@ LEGACY_IMAGE_CONFIG_KEYS = (
     'image_generation.automatic1111.base_url',
     'image_generation.automatic1111.api_auth',
     'image_generation.automatic1111.api_params',
+    *(AUTOMATIC1111_CONFIG_PREFIX + key for key in LEGACY_AUTOMATIC1111_PARAMS),
+    *(AUTOMATIC1111_CONFIG_PREFIX + key for key in LEGACY_AUTOMATIC1111_OVERRIDES),
     'images.edit.enable',
     'images.edit.engine',
     'images.edit.model',

@@ -164,6 +164,32 @@ export const getImageModels = async (token: string = '') => {
 	return res;
 };
 
+export const optimizeImageSettings = async (
+	token: string,
+	prompt: string,
+	currentSettings: Record<string, unknown>
+): Promise<
+	{
+		width?: number | null;
+		height?: number | null;
+		steps?: number | null;
+		reasoning: string;
+	} & Record<string, unknown>
+> => {
+	const response = await fetch(`${IMAGES_API_BASE_URL}/optimize-settings`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', authorization: `Bearer ${token}` },
+		body: JSON.stringify({ prompt, current_settings: currentSettings })
+	});
+	const result = await response.json();
+	if (!response.ok) {
+		throw new Error(
+			typeof result.detail === 'string' ? result.detail : 'Could not optimize image settings'
+		);
+	}
+	return result;
+};
+
 export const imageGenerations = async (token: string = '', prompt: string) => {
 	let error = null;
 

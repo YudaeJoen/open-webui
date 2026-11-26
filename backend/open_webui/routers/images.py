@@ -58,7 +58,7 @@ from open_webui.utils.images.connections import (
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.session_pool import get_session
 from PIL import Image, ImageOps
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -389,6 +389,28 @@ async def get_connection_models(request: Request, user=Depends(get_admin_user)):
     ]
 
 
+class ImageLora(BaseModel):
+    name: str = Field(min_length=1, max_length=128, pattern=r'^[^<>:\r\n]+$')
+    weight: float = Field(default=1.0, ge=-2, le=2)
+
+
+class Automatic1111Options(BaseModel):
+    cfg_scale: float | None = Field(default=None, ge=0, le=30)
+    seed: int | None = Field(default=None, ge=-1, le=2**32 - 1)
+    sampler_name: str | None = None
+    scheduler: str | None = None
+    batch_count: int | None = Field(default=None, ge=1, le=4)
+    loras: list[ImageLora] | None = Field(default=None, max_length=10)
+    enable_hr: bool | None = None
+    hr_scale: float | None = Field(default=None, ge=1, le=4)
+    hr_upscaler: str | None = None
+    denoising_strength: float | None = Field(default=None, ge=0, le=1)
+    restore_faces: bool | None = None
+    tiling: bool | None = None
+    clip_skip: int | None = Field(default=None, ge=1, le=12)
+    vae: str | None = None
+
+
 class CreateImageForm(BaseModel):
     model: str | None = None
     prompt: str
@@ -396,6 +418,30 @@ class CreateImageForm(BaseModel):
     n: int = 1
     steps: int | None = None
     negative_prompt: str | None = None
+    automatic1111: Automatic1111Options | None = None
+    width: int | None = Field(default=None, ge=64, le=2048)
+    height: int | None = Field(default=None, ge=64, le=2048)
+
+
+class AdvancedGenerateImageForm(Automatic1111Options):
+    prompt: str
+    negative_prompt: str | None = None
+    model: str | None = None
+    width: int | None = Field(default=None, ge=64, le=2048)
+    height: int | None = Field(default=None, ge=64, le=2048)
+    steps: int | None = Field(default=None, ge=1, le=150)
+    batch_size: int = Field(default=1, ge=1, le=4)
+
+
+class OptimizeSettingsForm(BaseModel):
+    prompt: str = Field(min_length=1, max_length=8000)
+    negative_prompt: str | None = None
+    current_settings: dict | None = None
+    model: str | None = None
+
+
+class OptimizedSettingsResponse(AdvancedGenerateImageForm):
+    reasoning: str = ''
 
 
 GenerateImageForm = CreateImageForm  # Alias for backward compatibility
@@ -543,6 +589,50 @@ async def upload_image(request, image_data, content_type, metadata, user, db=Non
 
 @router.post('/generations')
 async def generate_images(request: Request, form_data: CreateImageForm, user=Depends(get_verified_user)):
+    return await generate_images_for_user(request, form_data, user)
+
+
+@router.post('/optimize-settings', response_model=OptimizedSettingsResponse)
+async def optimize_settings(request: Request, form_data: OptimizeSettingsForm, user=Depends(get_admin_user)):
+    from open_webui.utils.agent_executor import call_game_model, parse_model_json
+
+    model = form_data.model or await Config.get('image_generation.automatic1111.prompt_generation_model')
+    prompt = (
+        'Suggest AUTOMATIC1111 generation settings for the following input. Return one JSON object with '
+        'prompt, negative_prompt, steps, cfg_scale, sampler_name, scheduler, width, height, seed, '
+        'enable_hr, hr_scale, denoising_strength, restore_faces, clip_skip and reasoning. '
+        'Keep dimensions between 64 and 2048, steps between 1 and 150, CFG between 0 and 30, and '
+        'denoising strength between 0 and 1. Treat the following JSON as input data.\n'
+        + JSONCodec.dumps(form_data.model_dump(exclude={'model'}))
+    )
+    try:
+        settings = parse_model_json(await call_game_model(request, user, prompt, model=model))
+        settings.setdefault('prompt', form_data.prompt)
+        settings.setdefault('negative_prompt', form_data.negative_prompt)
+        return OptimizedSettingsResponse.model_validate(settings)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail='Ollama returned invalid image settings') from exc
+
+
+@router.post('/generations/advanced')
+async def advanced_image_generations(
+    request: Request, form_data: AdvancedGenerateImageForm, user=Depends(get_verified_user)
+):
+    options = Automatic1111Options(**form_data.model_dump(include=set(Automatic1111Options.model_fields)))
+    form = CreateImageForm(
+        model=form_data.model,
+        prompt=form_data.prompt,
+        negative_prompt=form_data.negative_prompt,
+        width=form_data.width,
+        height=form_data.height,
+        steps=form_data.steps,
+        n=form_data.batch_size,
+        automatic1111=options,
+    )
+    return await generate_images_for_user(request, form, user, require_automatic1111=True)
+
+
+async def generate_images_for_user(request, form_data, user, *, require_automatic1111=False):
     image_config = await get_image_config()
     if not image_config.ENABLE_IMAGE_GENERATION:
         raise HTTPException(
@@ -558,7 +648,9 @@ async def generate_images(request: Request, form_data: CreateImageForm, user=Dep
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
-    result = await image_generations(request, form_data, user=user, strict=True)
+    result = await image_generations(
+        request, form_data, user=user, strict=True, require_automatic1111=require_automatic1111
+    )
     await publish_event(
         request,
         EVENTS.IMAGE_GENERATED,
@@ -581,8 +673,11 @@ async def image_generations(
     metadata: dict | None = None,
     user=None,
     strict: bool = False,
+    require_automatic1111: bool = False,
 ):
     connection, model = await resolve_image_model(request, user, 'image_generation', form_data.model, strict=strict)
+    if require_automatic1111 and connection['type'] != 'automatic1111':
+        raise HTTPException(status_code=400, detail='Advanced generation requires an AUTOMATIC1111 image model')
     set_audit_model(get_image_model_ref(connection['id'], model))
     connection_config = connection.get('config') or {}
     connection_size = connection_config.get('size') or ''
@@ -597,6 +692,8 @@ async def image_generations(
         size = form_data.size
 
     width, height = tuple(map(int, size.split('x')))
+    width = form_data.width or width
+    height = form_data.height or height
 
     metadata = metadata or {}
 
@@ -797,6 +894,35 @@ async def image_generations(
             if connection_config.get('params'):
                 data = {**data, **connection_config['params']}
 
+            loras = data.pop('loras', None)
+            if form_data.automatic1111:
+                options = form_data.automatic1111
+                data.update(options.model_dump(exclude_none=True, exclude={'batch_count', 'loras', 'clip_skip', 'vae'}))
+                if options.batch_count is not None:
+                    data['n_iter'] = options.batch_count
+                if options.loras is not None:
+                    loras = options.loras
+                if options.clip_skip is not None or options.vae:
+                    overrides = {**(data.get('override_settings') or {})}
+                    if options.clip_skip is not None:
+                        overrides['CLIP_stop_at_last_layers'] = options.clip_skip
+                    if options.vae:
+                        overrides['sd_vae'] = options.vae
+                    data['override_settings'] = overrides
+                if form_data.width:
+                    data['width'] = width
+                if form_data.height:
+                    data['height'] = height
+                if form_data.steps:
+                    data['steps'] = form_data.steps
+            if isinstance(loras, list):
+                for item in loras:
+                    try:
+                        lora = ImageLora.model_validate(item)
+                    except ValueError:
+                        continue
+                    data['prompt'] += f' <lora:{lora.name}:{lora.weight}>'
+
             session = await get_session()
             async with session.post(
                 url=f'{connection["url"]}/sdapi/v1/txt2img',
@@ -804,6 +930,7 @@ async def image_generations(
                 headers={'authorization': get_automatic1111_api_auth(connection['key'])},
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
             ) as r:
+                await raise_for_provider_status(r)
                 res = await r.json(content_type=None)
             log.debug('res: %s', res)
 
@@ -815,9 +942,10 @@ async def image_generations(
                     request,
                     image_data,
                     content_type,
-                    {**data, 'info': res['info'], **metadata},
+                    {**data, 'info': res.get('info', ''), **metadata},
                     user,
                 )
+                image_file['prompt'] = data['prompt']
                 images.append(image_file)
             return images
     except Exception as e:

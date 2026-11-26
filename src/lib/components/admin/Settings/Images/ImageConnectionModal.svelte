@@ -3,7 +3,7 @@
 	import { getContext, onMount } from 'svelte';
 	const i18n = getContext<any>('i18n');
 
-	import { verifyImageConnection } from '$lib/apis/images';
+	import { optimizeImageSettings, verifyImageConnection } from '$lib/apis/images';
 
 	import Modal from '$lib/components/common/Modal.svelte';
 	import Plus from '$lib/components/icons/Plus.svelte';
@@ -50,6 +50,16 @@
 		{ type: 'width', key: 'width', node_ids: '' },
 		{ type: 'height', key: 'height', node_ids: '' }
 	];
+	const OPTIMIZABLE_PARAMS = [
+		'cfg_scale',
+		'sampler_name',
+		'scheduler',
+		'seed',
+		'enable_hr',
+		'hr_scale',
+		'denoising_strength',
+		'restore_faces'
+	];
 
 	let connectionType: ConnectionType = 'openai';
 	let name = '';
@@ -80,6 +90,9 @@
 	let showDeleteConfirmDialog = false;
 	let showAccessControlModal = false;
 	let showAdvanced = false;
+	let testPrompt = '';
+	let optimizing = false;
+	let optimizationReason = '';
 
 	const inputClass =
 		'bg-transparent outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
@@ -152,6 +165,41 @@
 			return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
 		} catch {
 			return false;
+		}
+	};
+
+	const optimizeHandler = async () => {
+		if (!testPrompt.trim() || (params.trim() && !isJSONObject(params))) return;
+		optimizing = true;
+		optimizationReason = '';
+		try {
+			const current = params.trim() ? JSON.parse(params) : {};
+			const result = await optimizeImageSettings(localStorage.token, testPrompt.trim(), {
+				...Object.fromEntries(OPTIMIZABLE_PARAMS.map((key) => [key, current[key]])),
+				size,
+				steps
+			});
+			if (!show || connectionType !== 'automatic1111') return;
+			const updated = { ...current };
+			for (const key of OPTIMIZABLE_PARAMS) {
+				if (result[key] != null) updated[key] = result[key];
+			}
+			if (result.clip_skip != null) {
+				updated.override_settings = {
+					...updated.override_settings,
+					CLIP_stop_at_last_layers: result.clip_skip
+				};
+			}
+			params = JSON.stringify(updated, null, 2);
+			if (result.width && result.height) size = `${result.width}x${result.height}`;
+			if (result.steps != null) steps = String(result.steps);
+			optimizationReason = result.reasoning;
+		} catch (error) {
+			toast.error(
+				error instanceof Error ? error.message : $i18n.t('Could not optimize image settings')
+			);
+		} finally {
+			optimizing = false;
 		}
 	};
 
@@ -831,6 +879,32 @@
 											/>
 										</div>
 									</div>
+								</div>
+							{/if}
+							{#if connectionType === 'automatic1111'}
+								<div class="flex flex-col gap-1 mt-3">
+									<label for="image-optimization-prompt" class="text-xs text-base-500">
+										{$i18n.t('Prompt for settings optimization')}
+									</label>
+									<input
+										id="image-optimization-prompt"
+										class={inputClass}
+										bind:value={testPrompt}
+										placeholder={$i18n.t('Describe an example image')}
+									/>
+									<button
+										type="button"
+										class="self-start text-xs underline disabled:opacity-50"
+										disabled={optimizing ||
+											!testPrompt.trim() ||
+											(!!params.trim() && !isJSONObject(params))}
+										on:click={optimizeHandler}
+									>
+										{optimizing ? $i18n.t('Optimizing...') : $i18n.t('Optimize Settings')}
+									</button>
+									{#if optimizationReason}
+										<p class="text-xs text-base-500">{optimizationReason}</p>
+									{/if}
 								</div>
 							{/if}
 						{/if}
